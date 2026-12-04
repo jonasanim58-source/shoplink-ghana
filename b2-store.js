@@ -288,10 +288,169 @@ function createB2Store() {
     return operation;
   }
 
+
+  function replace(snapshot) {
+    const operation = writeQueue.then(async () => {
+      if (!database) {
+        throw new Error(
+          "B2 database has not been initialized."
+        );
+      }
+
+      const nextDatabase = validateDatabase(
+        clone(snapshot)
+      );
+
+      nextDatabase.updatedAt = new Date().toISOString();
+
+      const newBody = Buffer.from(
+        JSON.stringify(nextDatabase),
+        "utf8"
+      );
+
+      const previousBody = await getObjectBuffer(
+        s3,
+        bucket,
+        DATABASE_KEY
+      );
+
+      validateDatabase(
+        JSON.parse(previousBody.toString("utf8"))
+      );
+
+      const backupKey =
+        "backups/shoplink-before-refresh-" +
+        Date.now() + "-" +
+        crypto.randomUUID() + ".json";
+
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: backupKey,
+          Body: previousBody,
+          ContentType: "application/json"
+        })
+      );
+
+      const backupVerification = await getObjectBuffer(
+        s3,
+        bucket,
+        backupKey
+      );
+
+      if (
+        checksum(previousBody) !==
+        checksum(backupVerification)
+      ) {
+        throw new Error(
+          "Existing B2 database backup verification failed."
+        );
+      }
+
+      let replacementAttempted = false;
+
+      try {
+        replacementAttempted = true;
+
+        await s3.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: DATABASE_KEY,
+            Body: newBody,
+            ContentType: "application/json"
+          })
+        );
+
+        const newVerification = await getObjectBuffer(
+          s3,
+          bucket,
+          DATABASE_KEY
+        );
+
+        if (checksum(newBody) !== checksum(newVerification)) {
+          throw new Error(
+            "New B2 database checksum verification failed."
+          );
+        }
+
+        const verifiedDatabase = validateDatabase(
+          JSON.parse(newVerification.toString("utf8"))
+        );
+
+        database = verifiedDatabase;
+
+        console.log(
+          "ShopLink B2 database refreshed and verified."
+        );
+
+        return {
+          businesses: database.businesses.length,
+          products: database.products.length,
+          backupFile: backupKey,
+          sha256: checksum(newBody)
+        };
+
+      } catch (error) {
+        if (replacementAttempted) {
+          try {
+            await s3.send(
+              new PutObjectCommand({
+                Bucket: bucket,
+                Key: DATABASE_KEY,
+                Body: previousBody,
+                ContentType: "application/json"
+              })
+            );
+
+            const restoredBody = await getObjectBuffer(
+              s3,
+              bucket,
+              DATABASE_KEY
+            );
+
+            if (
+              checksum(previousBody) !==
+              checksum(restoredBody)
+            ) {
+              throw new Error(
+                "Restored database checksum does not match."
+              );
+            }
+
+            console.log(
+              "Previous B2 database successfully restored."
+            );
+
+          } catch (restoreError) {
+            throw new Error(
+              "Refresh failed and automatic restoration failed. " +
+              "The previous database backup is at " +
+              backupKey + ". Original error: " +
+              error.message + ". Restoration error: " +
+              restoreError.message
+            );
+          }
+        }
+
+        throw error;
+      }
+    });
+
+    writeQueue = operation.catch(error => {
+      console.error(
+        "ShopLink B2 database replacement failed:",
+        error
+      );
+    });
+
+    return operation;
+  }
+
   return {
     initialize,
     read,
-    update
+    update,
+    replace
   };
 }
 

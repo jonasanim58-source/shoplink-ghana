@@ -235,6 +235,120 @@ module.exports = function registerB2Migration(app) {
     }
   });
 
+  /* PROTECTED B2 DATABASE REFRESH */
+  app.post("/api/admin/refresh-b2-database", async (req, res) => {
+    try {
+      const authorization = req.headers.authorization || "";
+      const suppliedToken = authorization.startsWith("Bearer ")
+        ? authorization.slice(7)
+        : "";
+
+      if (!safeCompare(
+        suppliedToken,
+        process.env.B2_MIGRATION_TOKEN
+      )) {
+        return res.status(401).json({
+          error: "Unauthorized."
+        });
+      }
+
+      if ((process.env.DATA_STORE || "supabase") !== "supabase") {
+        return res.status(409).json({
+          error: "Refresh is allowed only while Supabase is active."
+        });
+      }
+
+      const required = [
+        "SUPABASE_URL",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "B2_KEY_ID",
+        "B2_APPLICATION_KEY",
+        "B2_BUCKET_NAME",
+        "B2_REGION",
+        "B2_ENDPOINT"
+      ];
+
+      const missing = required.filter(
+        name => !process.env[name]
+      );
+
+      if (missing.length) {
+        return res.status(500).json({
+          error: "Missing storage configuration.",
+          missing
+        });
+      }
+
+      const supabase = createClient(
+        process.env.SUPABASE_URL,
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+      );
+
+      console.log("Reading latest ShopLink data from Supabase...");
+
+      const businesses = await readAllRows(
+        supabase,
+        "businesses"
+      );
+
+      const products = await readAllRows(
+        supabase,
+        "products"
+      );
+
+      const businessIds = new Set(
+        businesses.map(item => String(item.id))
+      );
+
+      const orphanProducts = products.filter(
+        item => !businessIds.has(String(item.business_id))
+      );
+
+      if (orphanProducts.length > 0) {
+        return res.status(409).json({
+          error: "Refresh stopped: products reference missing businesses.",
+          orphanProductCount: orphanProducts.length
+        });
+      }
+
+      const snapshot = {
+        format: "shoplink-ghana-database-v1",
+        createdAt: new Date().toISOString(),
+        businesses,
+        products
+      };
+
+      console.log("Initializing B2 store before refresh...");
+
+      const createB2Store = require("./b2-store");
+      const store = createB2Store();
+
+      await store.initialize();
+
+      console.log("Replacing B2 database with latest Supabase snapshot...");
+
+      const result = await store.replace(snapshot);
+
+      return res.json({
+        ok: true,
+        refreshed: true,
+        businesses: result.businesses,
+        products: result.products,
+        databaseFile: "data/shoplink-ghana-database.json",
+        previousDatabaseBackup: result.backupFile,
+        sha256: result.sha256,
+        message: "B2 database refreshed and verified. Supabase was not changed."
+      });
+
+    } catch (error) {
+      console.error("B2 database refresh error:", error);
+
+      return res.status(500).json({
+        error: "B2 database refresh failed. Check server logs."
+      });
+    }
+  });
+
   /* PROTECTED B2 DATABASE INITIALIZATION */
   app.post("/api/admin/initialize-b2-store", async (req, res) => {
     try {
