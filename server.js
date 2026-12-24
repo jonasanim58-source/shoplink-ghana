@@ -65,7 +65,11 @@ let b2Store = null;
    EXPRESS
 ========================================================= */
 
-app.use(express.json());
+app.use(express.json({
+  verify: (req, res, buffer) => {
+    req.rawBody = Buffer.from(buffer);
+  }
+}));
 
 app.use(
   express.static(
@@ -1506,9 +1510,462 @@ app.post(
 );
 
 /* =========================================================
+   SHOPLINK REGISTRATION + CUSTOMER COMMUNICATIONS
+========================================================= */
+
+const registrationAttempts = new Map();
+
+function cleanText(value, max = 200) {
+  return String(value || "").trim().slice(0, max);
+}
+
+function isValidEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || "").trim());
+}
+
+function normalizePhone(value) {
+  let phone = String(value || "").replace(/[^0-9+]/g, "");
+  if (phone.startsWith("00")) phone = "+" + phone.slice(2);
+  if (phone.startsWith("0")) phone = "+233" + phone.slice(1);
+  if (/^233/.test(phone)) phone = "+" + phone;
+  if (!phone.startsWith("+")) phone = "+" + phone;
+  return /^\+[1-9][0-9]{7,14}$/.test(phone) ? phone : "";
+}
+
+function requestIp(req) {
+  return String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+    .split(",")[0].trim();
+}
+
+function checkRegistrationRate(req) {
+  const key = requestIp(req);
+  const now = Date.now();
+  const previous = registrationAttempts.get(key) || [];
+  const recent = previous.filter(time => now - time < 60 * 60 * 1000);
+  if (recent.length >= 8) return false;
+  recent.push(now);
+  registrationAttempts.set(key, recent);
+  return true;
+}
+
+function adminPasswordFrom(req) {
+  return req.body?.adminPassword || req.headers["x-shoplink-admin-password"] || "";
+}
+
+function requireAdmin(req, res, next) {
+  if (!checkAdminPassword(adminPasswordFrom(req))) {
+    return res.status(403).json({ error: "Incorrect admin password." });
+  }
+  next();
+}
+
+function publicMember(member) {
+  const { unsubscribe_token, ...safe } = member;
+  return safe;
+}
+
+app.post("/api/register", async (req, res) => {
+  try {
+    if (!checkRegistrationRate(req)) {
+      return res.status(429).json({ error: "Too many registration attempts. Please try again later." });
+    }
+
+    // Honeypot field for basic automated-spam protection.
+    if (cleanText(req.body?.website, 200)) {
+      return res.status(201).json({ ok: true, message: "Registration received." });
+    }
+
+    const name = cleanText(req.body?.name, 100);
+    const email = cleanText(req.body?.email, 180).toLowerCase();
+    const phone = normalizePhone(req.body?.phone);
+    const accountType = req.body?.accountType === "business_owner" ? "business_owner" : "community";
+    const businessName = cleanText(req.body?.businessName, 120);
+    const businessDescription = cleanText(req.body?.businessDescription, 500);
+    const emailOptIn = req.body?.emailOptIn === true;
+    const whatsappOptIn = req.body?.whatsappOptIn === true;
+
+    if (!name || (!email && !phone)) {
+      return res.status(400).json({ error: "Enter your name and at least one contact method: email or phone." });
+    }
+    if (email && !isValidEmail(email)) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+    if (req.body?.phone && !phone) {
+      return res.status(400).json({ error: "Please enter a valid phone number with country code or Ghana local format." });
+    }
+    if (emailOptIn && !email) {
+      return res.status(400).json({ error: "Enter an email address to opt in to email updates." });
+    }
+    if (whatsappOptIn && !phone) {
+      return res.status(400).json({ error: "Enter a valid phone number to opt in to WhatsApp updates." });
+    }
+    if (accountType === "business_owner" && !businessName) {
+      return res.status(400).json({ error: "Business owners must enter their business name." });
+    }
+
+    const { data: existingByEmail, error: emailLookupError } = email
+      ? await supabase.from("members").select("id,email").eq("email", email).maybeSingle()
+      : { data: null, error: null };
+    if (emailLookupError) throw new Error(emailLookupError.message);
+    if (existingByEmail) {
+      return res.status(409).json({ error: "This email is already registered. You can contact ShopLink if you need help." });
+    }
+
+    const unsubscribeToken = crypto.randomBytes(24).toString("hex");
+    const now = new Date().toISOString();
+    const { data: member, error: insertError } = await supabase.from("members").insert({
+      name,
+      email: email || null,
+      phone: phone || null,
+      account_type: accountType,
+      business_name: businessName || null,
+      business_description: businessDescription || null,
+      email_marketing_opt_in: emailOptIn,
+      whatsapp_marketing_opt_in: whatsappOptIn,
+      email_opt_in_at: emailOptIn ? now : null,
+      whatsapp_opt_in_at: whatsappOptIn ? now : null,
+      unsubscribe_token: unsubscribeToken,
+      status: "active"
+    }).select("id,name,email,phone,account_type,business_name,email_marketing_opt_in,whatsapp_marketing_opt_in,created_at").single();
+    if (insertError) throw new Error(insertError.message);
+
+    if (accountType === "business_owner") {
+      const { error: applicationError } = await supabase.from("seller_applications").insert({
+        member_id: member.id,
+        applicant_name: name,
+        email: email || null,
+        phone: phone || null,
+        business_name: businessName,
+        business_description: businessDescription || "",
+        status: "pending"
+      });
+      if (applicationError) {
+        await supabase.from("members").delete().eq("id", member.id);
+        throw new Error(applicationError.message);
+      }
+    }
+
+    return res.status(201).json({
+      ok: true,
+      message: accountType === "business_owner"
+        ? "Registration received. Your business-owner request has been submitted for review."
+        : "Welcome to ShopLink Ghana. Your registration has been received.",
+      member
+    });
+  } catch (error) {
+    console.error("ShopLink registration error:", error);
+    return res.status(500).json({ error: "Registration could not be completed. Please try again." });
+  }
+});
+
+app.get("/api/unsubscribe", async (req, res) => {
+  try {
+    const token = cleanText(req.query.token, 100);
+    const channel = req.query.channel === "whatsapp" ? "whatsapp" : "email";
+    if (!token) return res.status(400).send("Invalid unsubscribe link.");
+    const { data: member, error } = await supabase.from("members").select("id,email_marketing_opt_in,whatsapp_marketing_opt_in").eq("unsubscribe_token", token).maybeSingle();
+    if (error || !member) return res.status(404).send("This unsubscribe link is invalid or has expired.");
+    const changes = channel === "whatsapp"
+      ? { whatsapp_marketing_opt_in: false, whatsapp_unsubscribed_at: new Date().toISOString() }
+      : { email_marketing_opt_in: false, email_unsubscribed_at: new Date().toISOString() };
+    const { error: updateError } = await supabase.from("members").update(changes).eq("id", member.id);
+    if (updateError) throw new Error(updateError.message);
+    return res.status(200).send(`You have been unsubscribed from ShopLink ${channel} marketing messages.`);
+  } catch (error) {
+    console.error("Unsubscribe error:", error);
+    return res.status(500).send("We could not process your request. Please try again.");
+  }
+});
+
+app.get("/api/admin/communications/summary", requireAdmin, async (req, res) => {
+  try {
+    const [members, applications, campaigns, templates] = await Promise.all([
+      supabase.from("members").select("*"),
+      supabase.from("seller_applications").select("*"),
+      supabase.from("campaigns").select("*"),
+      supabase.from("message_templates").select("*")
+    ]);
+    for (const result of [members, applications, campaigns, templates]) {
+      if (result.error) throw new Error(result.error.message);
+    }
+    const list = members.data || [];
+    return res.json({
+      totalMembers: list.length,
+      communityMembers: list.filter(item => item.account_type === "community").length,
+      businessOwners: list.filter(item => item.account_type === "business_owner").length,
+      emailOptIns: list.filter(item => item.email_marketing_opt_in && item.email).length,
+      whatsappOptIns: list.filter(item => item.whatsapp_marketing_opt_in && item.phone).length,
+      pendingApplications: (applications.data || []).filter(item => item.status === "pending").length,
+      recentMembers: list.sort((a,b) => String(b.created_at || "").localeCompare(String(a.created_at || ""))).slice(0, 8).map(publicMember),
+      campaigns: (campaigns.data || []).sort((a,b) => String(b.created_at || "").localeCompare(String(a.created_at || ""))).slice(0, 10),
+      templates: templates.data || [],
+      providers: {
+        email: Boolean(process.env.RESEND_API_KEY && process.env.SHOPLINK_EMAIL_FROM),
+        whatsapp: Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID)
+      }
+    });
+  } catch (error) {
+    console.error("Communications summary error:", error);
+    return res.status(500).json({ error: "Could not load communications dashboard." });
+  }
+});
+
+app.get("/api/admin/communications/members", requireAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase.from("members").select("*").order("created_at", { ascending: false }).limit(5000);
+    if (error) throw new Error(error.message);
+    return res.json({ members: (data || []).map(publicMember) });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ error: "Could not load members." });
+  }
+});
+
+app.get("/api/admin/communications/applications", requireAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase.from("seller_applications").select("*").order("created_at", { ascending: false }).limit(2000);
+    if (error) throw new Error(error.message);
+    return res.json({ applications: data || [] });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ error: "Could not load business-owner applications." });
+  }
+});
+
+app.post("/api/admin/communications/templates", requireAdmin, async (req, res) => {
+  try {
+    const name = cleanText(req.body?.name, 100);
+    const channel = ["email", "whatsapp"].includes(req.body?.channel) ? req.body.channel : "email";
+    const subject = cleanText(req.body?.subject, 180);
+    const body = cleanText(req.body?.body, 5000);
+    const whatsappTemplateName = cleanText(req.body?.whatsappTemplateName, 100);
+    const whatsappLanguage = cleanText(req.body?.whatsappLanguage || "en", 20);
+    if (!name || (!body && !whatsappTemplateName)) return res.status(400).json({ error: "Template name and message content are required." });
+    const { data, error } = await supabase.from("message_templates").insert({
+      name, channel, subject, body, whatsapp_template_name: whatsappTemplateName,
+      whatsapp_language: whatsappLanguage, created_at: new Date().toISOString()
+    }).select("*").single();
+    if (error) throw new Error(error.message);
+    return res.status(201).json({ ok: true, template: data });
+  } catch (error) {
+    console.error("Save template error:", error);
+    return res.status(500).json({ error: "Could not save message template." });
+  }
+});
+
+async function sendShopLinkEmail(member, subject, message) {
+  const apiKey = process.env.RESEND_API_KEY;
+  const from = process.env.SHOPLINK_EMAIL_FROM;
+  if (!apiKey || !from) throw new Error("Email is not configured. Add RESEND_API_KEY and SHOPLINK_EMAIL_FROM to Render.");
+  const unsubscribeUrl = `${process.env.PUBLIC_BASE_URL || "https://shoplink-ghana.onrender.com"}/api/unsubscribe?channel=email&token=${encodeURIComponent(member.unsubscribe_token)}`;
+  const htmlMessage = String(message).split("\n").map(line => line.replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]))).join("<br>");
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from,
+      to: [member.email],
+      subject,
+      html: `<div style="font-family:Arial,sans-serif;line-height:1.6">${htmlMessage}<hr><p style="font-size:12px;color:#666">You receive ShopLink updates because you opted in. <a href="${unsubscribeUrl}">Unsubscribe</a>.</p></div>`
+    })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.message || result.error || `Email provider returned ${response.status}.`);
+  return result.id || "sent";
+}
+
+async function sendShopLinkWhatsApp(member, templateName, language, bodyParameters) {
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  if (!token || !phoneNumberId) throw new Error("WhatsApp is not configured. Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID to Render.");
+  const version = process.env.WHATSAPP_API_VERSION || "v27.0";
+  const components = Array.isArray(bodyParameters) && bodyParameters.length
+    ? [{ type: "body", parameters: bodyParameters.map(text => ({ type: "text", text: String(text).slice(0, 1024) })) }]
+    : undefined;
+  const template = { name: templateName, language: { code: language || "en" } };
+  if (components) template.components = components;
+  const response = await fetch(`https://graph.facebook.com/${version}/${phoneNumberId}/messages`, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to: member.phone.replace(/^\+/, ""), type: "template", template })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error?.message || `WhatsApp provider returned ${response.status}.`);
+  return result.messages?.[0]?.id || "sent";
+}
+
+async function processShopLinkCampaign(campaignId, selected, settings) {
+  let sent = 0;
+  let failed = 0;
+  const errors = [];
+
+  try {
+    await supabase.from("campaigns").update({ status: "sending" }).eq("id", campaignId);
+
+    // Small concurrent batches keep provider calls controlled while the
+    // HTTP request returns immediately to the admin dashboard.
+    for (let index = 0; index < selected.length; index += 5) {
+      const batch = selected.slice(index, index + 5);
+      await Promise.all(batch.map(async member => {
+        const tasks = [];
+        if ((settings.channel === "email" || settings.channel === "both") && member.email && member.email_marketing_opt_in) {
+          tasks.push(sendShopLinkEmail(member, settings.subject, settings.emailBody));
+        }
+        if ((settings.channel === "whatsapp" || settings.channel === "both") && member.phone && member.whatsapp_marketing_opt_in) {
+          const unsubscribeUrl = `${process.env.PUBLIC_BASE_URL || "https://shoplink-ghana.onrender.com"}/api/unsubscribe?channel=whatsapp&token=${encodeURIComponent(member.unsubscribe_token)}`;
+          tasks.push(sendShopLinkWhatsApp(member, settings.whatsappTemplateName, settings.whatsappLanguage, [...settings.whatsappBodyParameters, unsubscribeUrl]));
+        }
+        const results = await Promise.allSettled(tasks);
+        const recipientSucceeded = results.some(result => result.status === "fulfilled");
+        const recipientFailed = results.some(result => result.status === "rejected");
+        if (recipientSucceeded) sent++;
+        if (recipientFailed || !recipientSucceeded) {
+          failed++;
+          for (const result of results) {
+            if (result.status === "rejected" && errors.length < 10) {
+              errors.push(result.reason?.message || "Delivery failed.");
+            }
+          }
+        }
+      }));
+    }
+
+    const status = failed === 0 ? "completed" : (sent === 0 ? "failed" : "completed_with_errors");
+    const { error: updateError } = await supabase.from("campaigns").update({
+      status,
+      sent_count: sent,
+      failed_count: failed,
+      completed_at: new Date().toISOString(),
+      error_summary: errors.join(" | ").slice(0, 1500)
+    }).eq("id", campaignId);
+    if (updateError) throw new Error(updateError.message);
+    console.log(`ShopLink campaign ${campaignId} finished: ${sent} sent, ${failed} failed.`);
+  } catch (error) {
+    console.error("Background campaign error:", error);
+    await supabase.from("campaigns").update({
+      status: "failed",
+      sent_count: sent,
+      failed_count: Math.max(failed, selected.length - sent),
+      completed_at: new Date().toISOString(),
+      error_summary: String(error.message || error).slice(0, 1500)
+    }).eq("id", campaignId);
+  }
+}
+
+app.post("/api/admin/communications/campaigns", requireAdmin, async (req, res) => {
+  try {
+    const channel = ["email", "whatsapp", "both"].includes(req.body?.channel) ? req.body.channel : "email";
+    const audience = ["all", "community", "business_owners"].includes(req.body?.audience) ? req.body.audience : "all";
+    const subject = cleanText(req.body?.subject, 180);
+    const emailBody = cleanText(req.body?.emailBody, 5000);
+    const whatsappTemplateName = cleanText(req.body?.whatsappTemplateName, 100);
+    const whatsappLanguage = cleanText(req.body?.whatsappLanguage || "en", 20);
+    const whatsappBodyParameters = Array.isArray(req.body?.whatsappBodyParameters) ? req.body.whatsappBodyParameters.slice(0, 9) : [];
+    if ((channel === "email" || channel === "both") && (!subject || !emailBody)) return res.status(400).json({ error: "Email subject and message are required." });
+    if ((channel === "whatsapp" || channel === "both") && !whatsappTemplateName) return res.status(400).json({ error: "Enter an approved WhatsApp template name." });
+    if ((channel === "email" || channel === "both") && (!process.env.RESEND_API_KEY || !process.env.SHOPLINK_EMAIL_FROM)) return res.status(400).json({ error: "Email is not configured yet. Add RESEND_API_KEY and SHOPLINK_EMAIL_FROM to Render." });
+    if ((channel === "whatsapp" || channel === "both") && (!process.env.WHATSAPP_ACCESS_TOKEN || !process.env.WHATSAPP_PHONE_NUMBER_ID)) return res.status(400).json({ error: "WhatsApp is not configured yet. Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID to Render." });
+
+    const { data: allMembers, error: membersError } = await supabase.from("members").select("*");
+    if (membersError) throw new Error(membersError.message);
+    const wantsEmail = channel === "email" || channel === "both";
+    const wantsWhatsApp = channel === "whatsapp" || channel === "both";
+    const selected = (allMembers || []).filter(member => {
+      if (member.status === "deleted") return false;
+      if (audience !== "all" && member.account_type !== audience) return false;
+      const emailEligible = wantsEmail && Boolean(member.email && member.email_marketing_opt_in);
+      const whatsappEligible = wantsWhatsApp && Boolean(member.phone && member.whatsapp_marketing_opt_in);
+      return emailEligible || whatsappEligible;
+    });
+    if (!selected.length) return res.status(400).json({ error: "No opted-in contacts match this audience and channel." });
+    if (selected.length > 500) return res.status(400).json({ error: "This campaign has more than 500 recipients. Please reduce the audience or split the campaign." });
+
+    const campaign = {
+      channel, audience, subject: subject || null,
+      whatsapp_template_name: whatsappTemplateName || null,
+      recipient_count: selected.length,
+      status: "queued",
+      sent_count: 0,
+      failed_count: 0,
+      created_at: new Date().toISOString()
+    };
+    const { data: savedCampaign, error: campaignError } = await supabase.from("campaigns").insert(campaign).select("*").single();
+    if (campaignError) throw new Error(campaignError.message);
+
+    const settings = { channel, subject, emailBody, whatsappTemplateName, whatsappLanguage, whatsappBodyParameters };
+    setImmediate(() => processShopLinkCampaign(savedCampaign.id, selected, settings));
+
+    return res.status(202).json({
+      ok: true,
+      campaignId: savedCampaign.id,
+      recipientCount: selected.length,
+      status: "queued",
+      message: "Campaign queued. ShopLink is sending to eligible contacts in the background. Refresh the dashboard to see the final report."
+    });
+  } catch (error) {
+    console.error("Campaign send error:", error);
+    return res.status(500).json({ error: error.message || "Campaign could not be started." });
+  }
+});
+
+/* =========================================================
+   WHATSAPP OPT-OUT WEBHOOK (OPTIONAL)
+========================================================= */
+
+app.get("/api/whatsapp/webhook", (req, res) => {
+  const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
+  if (!verifyToken) return res.sendStatus(404);
+  const valid = req.query["hub.mode"] === "subscribe" &&
+    req.query["hub.verify_token"] === verifyToken;
+  if (!valid) return res.sendStatus(403);
+  return res.status(200).send(String(req.query["hub.challenge"] || ""));
+});
+
+app.post("/api/whatsapp/webhook", async (req, res) => {
+  try {
+    const appSecret = process.env.WHATSAPP_APP_SECRET;
+    const signature = String(req.headers["x-hub-signature-256"] || "");
+    if (!appSecret || !signature.startsWith("sha256=")) return res.sendStatus(403);
+    const expected = "sha256=" + crypto.createHmac("sha256", appSecret).update(req.rawBody || Buffer.alloc(0)).digest("hex");
+    const suppliedBuffer = Buffer.from(signature);
+    const expectedBuffer = Buffer.from(expected);
+    if (suppliedBuffer.length !== expectedBuffer.length || !crypto.timingSafeEqual(suppliedBuffer, expectedBuffer)) return res.sendStatus(403);
+
+    const entries = req.body?.entry || [];
+    for (const entry of entries) {
+      for (const change of (entry.changes || [])) {
+        for (const message of (change.value?.messages || [])) {
+          const text = String(message.text?.body || "").trim().toLowerCase();
+          if (!["stop", "unsubscribe", "cancel", "end", "quit"].includes(text)) continue;
+          const phone = normalizePhone(message.from || "");
+          if (!phone) continue;
+          const { data: members, error } = await supabase.from("members").select("id").eq("phone", phone);
+          if (error) throw new Error(error.message);
+          for (const member of (members || [])) {
+            await supabase.from("members").update({ whatsapp_marketing_opt_in: false, whatsapp_unsubscribed_at: new Date().toISOString() }).eq("id", member.id);
+          }
+        }
+      }
+    }
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error("WhatsApp webhook error:", error);
+    return res.sendStatus(200);
+  }
+});
+
+/* =========================================================
    PAGES
 ========================================================= */
 
+
+app.get("/register", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "register.html"));
+});
+
+app.get("/admin-communications", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "admin-communications.html"));
+});
 
 app.get("/shops", (req, res) => {
   res.sendFile(

@@ -34,6 +34,21 @@ function validateDatabase(database) {
     );
   }
 
+  // Add new CRM collections when loading older databases. Existing
+  // businesses and products are never replaced or re-created.
+  for (const collection of [
+    "members",
+    "seller_applications",
+    "campaigns",
+    "message_templates"
+  ]) {
+    if (database[collection] === undefined) {
+      database[collection] = [];
+    } else if (!Array.isArray(database[collection])) {
+      throw new Error(`Invalid ShopLink ${collection} collection.`);
+    }
+  }
+
   const businessIds = new Set(
     database.businesses.map(
       item => String(item.id)
@@ -123,6 +138,7 @@ function createB2Store() {
 
   let database = null;
   let writeQueue = Promise.resolve();
+  let needsSchemaMigrationBackup = false;
 
   async function initialize() {
     if (database) {
@@ -149,6 +165,13 @@ function createB2Store() {
       const parsed = JSON.parse(
         existing.toString("utf8")
       );
+
+      needsSchemaMigrationBackup = [
+        "members",
+        "seller_applications",
+        "campaigns",
+        "message_templates"
+      ].some(collection => parsed[collection] === undefined);
 
       database = validateDatabase(parsed);
 
@@ -264,6 +287,24 @@ function createB2Store() {
         "utf8"
       );
 
+      if (needsSchemaMigrationBackup) {
+        const previousBody = await getObjectBuffer(s3, bucket, DATABASE_KEY);
+        const backupKey =
+          "backups/shoplink-before-communications-schema-" +
+          Date.now() + "-" + crypto.randomUUID() + ".json";
+        await s3.send(new PutObjectCommand({
+          Bucket: bucket,
+          Key: backupKey,
+          Body: previousBody,
+          ContentType: "application/json"
+        }));
+        const verifiedBackup = await getObjectBuffer(s3, bucket, backupKey);
+        if (checksum(previousBody) !== checksum(verifiedBackup)) {
+          throw new Error("Pre-migration B2 backup verification failed. Database update stopped.");
+        }
+        console.log("Existing ShopLink database backed up before adding communications collections:", backupKey);
+      }
+
       await s3.send(
         new PutObjectCommand({
           Bucket: bucket,
@@ -274,6 +315,7 @@ function createB2Store() {
       );
 
       database = draft;
+      needsSchemaMigrationBackup = false;
 
       return result === undefined ? undefined : clone(result);
     });
@@ -378,6 +420,7 @@ function createB2Store() {
         );
 
         database = verifiedDatabase;
+        needsSchemaMigrationBackup = false;
 
         console.log(
           "ShopLink B2 database refreshed and verified."

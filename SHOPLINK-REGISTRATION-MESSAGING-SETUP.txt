@@ -1,0 +1,99 @@
+SHOPLINK GHANA — REGISTRATION & COMMUNICATIONS UPDATE
+
+FILES IN THIS UPDATE
+--------------------
+Replace these existing repository files:
+  server.js
+  b2-store.js
+  b2-supabase-adapter.js
+  public/index.html
+  public/seller.html
+  public/shop.html
+
+Add these new files:
+  public/register.html
+  public/admin-communications.html
+
+Do not delete or replace other files in the public folder. Keep b2-migration.js,
+marketplace.html, styles.css, package.json and all other existing project files.
+
+WHAT THIS ADDS
+--------------
+- Community member registration.
+- Business-owner registration and seller applications (pending review; it does
+  not automatically create a seller shop or change the existing seller login).
+- Separate, unchecked-by-default email and WhatsApp marketing consent.
+- Member counts, registrations and seller applications in the admin dashboard.
+- Saved message templates and bulk campaign sending to opted-in contacts.
+- Email unsubscribe links and WhatsApp opt-out links.
+- Optional signed WhatsApp webhook handling for STOP / UNSUBSCRIBE replies.
+- New B2 database collections are added when missing. Before the first write to
+  an older database, the B2 store creates and verifies a backup of the existing
+  database object. Existing businesses and products are retained.
+
+PAGES
+-----
+Public registration: https://shoplink-ghana.onrender.com/register
+Admin communications: https://shoplink-ghana.onrender.com/admin-communications
+
+RENDER ENVIRONMENT VARIABLES
+----------------------------
+Keep all current environment variables as they are. In particular, do not
+change DATA_STORE, any B2 credentials, SUPABASE_URL, or
+SUPABASE_SERVICE_ROLE_KEY.
+
+For email campaigns, add:
+  RESEND_API_KEY=your_resend_api_key
+  SHOPLINK_EMAIL_FROM=ShopLink Ghana <updates@your-verified-domain.com>
+  PUBLIC_BASE_URL=https://shoplink-ghana.onrender.com
+
+The sender domain must be verified with Resend before production sending.
+
+For WhatsApp campaigns, add:
+  WHATSAPP_ACCESS_TOKEN=your_meta_whatsapp_access_token
+  WHATSAPP_PHONE_NUMBER_ID=your_whatsapp_phone_number_id
+  WHATSAPP_API_VERSION=v27.0
+
+For incoming STOP replies / webhook verification, also add:
+  WHATSAPP_APP_SECRET=your_meta_app_secret
+  WHATSAPP_WEBHOOK_VERIFY_TOKEN=your_private_webhook_verify_token
+
+Configure the Meta webhook URL as:
+  https://shoplink-ghana.onrender.com/api/whatsapp/webhook
+
+The WhatsApp webhook requires Meta's X-Hub-Signature-256 signature and will
+reject unsigned requests. WhatsApp templates must be approved by Meta. The
+WhatsApp template used for campaigns must include a final body placeholder for
+the unsubscribe URL; ShopLink appends the individual recipient's link as the
+last body parameter. Use the template's exact language code (for example en or
+en_US).
+
+DEPLOYMENT STEPS
+----------------
+1. Make a backup of the GitHub repository before replacing files.
+2. In GitHub, replace the six existing files listed above, preserving their
+   exact paths. Add the two new HTML files under public/.
+3. Commit the changes to the main branch.
+4. Wait for Render to deploy successfully.
+5. Open /register and submit a test registration with your own email/phone.
+6. Open /admin-communications and enter the existing SHOPLINK_ADMIN_PASSWORD.
+7. Confirm the test member appears and the correct consent counts increase.
+8. Configure the email and WhatsApp provider variables before sending any real
+   campaign. Test with a small audience first.
+
+IMPORTANT LIMITS / NOTES
+-----------------------
+- Registration captures contact profiles; it does not create a customer login
+  password or customer account portal.
+- Existing buyers who only contacted sellers directly on WhatsApp are not
+  automatically in the ShopLink member list. They must register and opt in.
+- Campaigns send only to contacts who opted in to the selected channel. A person
+  can opt in to email, WhatsApp, both, or neither.
+- Email campaigns use Resend. WhatsApp campaigns use the official Meta Cloud API
+  and approved templates. Provider charges, eligibility and account setup may
+  apply; check the provider's current terms before sending.
+- Campaign jobs run in the background in batches and are logged in B2. If the
+  Render service is restarted during a campaign, a campaign may stop before all
+  recipients are processed; check its status before retrying to avoid duplicate
+  messages.
+- Supabase settings and environment variables are not modified by this update.

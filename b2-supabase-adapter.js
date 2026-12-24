@@ -123,7 +123,14 @@ function createB2SupabaseAdapter(store) {
           const database = store.read();
 
           if (
-            !["businesses", "products"].includes(query.table) ||
+            ![
+              "businesses",
+              "products",
+              "members",
+              "seller_applications",
+              "campaigns",
+              "message_templates"
+            ].includes(query.table) ||
             !Array.isArray(database[query.table])
           ) {
             throw new Error("Unknown database table.");
@@ -159,6 +166,14 @@ function createB2SupabaseAdapter(store) {
                   rows.some(item => item.slug === row.slug)
                 ) {
                   throw new Error("Shop slug already exists.");
+                }
+
+                if (
+                  query.table === "members" &&
+                  row.email &&
+                  rows.some(item => String(item.email || "").toLowerCase() === String(row.email).toLowerCase())
+                ) {
+                  throw new Error("This email is already registered.");
                 }
 
                 rows.push(row);
